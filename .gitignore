@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Terraform & AWS (never commit state, plugins, secrets, or built zips)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.auto.tfvars
+crash.log
+crash.*.log
+*.zip
+.env
+.env.*
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/
