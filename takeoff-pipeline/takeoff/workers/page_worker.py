@@ -31,15 +31,18 @@ def process_page(db, ctx):
         if key is not None:
             memo.put(key, measurement)
 
-    stored = repo_results.record(
+    repo_results.record(
         db, ctx.receipt, job.job_id, ctx.page_no, measurement.area_sqft, measurement.source
     )
-    if stored:
-        repo_jobs.increment_done(db, job.job_id)
 
     row = repo_jobs.get(db, job.job_id)
-    progress.publish(job.job_id, ctx.page_no, row["pages_done"], row["total_pages"])
+    progress.publish(
+        job.job_id,
+        ctx.page_no,
+        min(row["pages_done"] + 1, row["total_pages"]),
+        row["total_pages"],
+    )
 
-    repo_pages.set_status(db, job.job_id, ctx.page_no, "done")
+    repo_pages.mark_done(db, job.job_id, ctx.page_no)
     log.debug("page %s/%s done (attempt %s)", job.job_id, ctx.page_no, ctx.attempt)
     return measurement

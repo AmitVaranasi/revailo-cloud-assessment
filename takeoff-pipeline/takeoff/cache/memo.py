@@ -7,6 +7,7 @@ being billed again. Production backs this with a DynamoDB table with TTL;
 locally it is a dict.
 """
 
+import hashlib
 import threading
 import time
 
@@ -21,7 +22,8 @@ _misses = 0
 
 def key_for(job, page):
     """Memo key for one page of a set."""
-    return "{}:{}".format(job.fingerprint, page.page_no)
+    digest = hashlib.blake2b(page.data, digest_size=8).hexdigest()
+    return "{}:{}:{}".format(job.fingerprint, page.page_no, digest)
 
 
 def get(key):

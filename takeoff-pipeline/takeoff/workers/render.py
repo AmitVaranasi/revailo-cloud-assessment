@@ -33,10 +33,11 @@ def render_page(job, page_no):
 
 
 def sheet_label(page_no):
-    """Sheet label for a page, e.g. page 1 is A-01 and page 150 is B-51.
+    """Sheet label for a page, e.g. page 1 is A-01 and page 150 is B-50.
 
     The series letter advances every SHEETS_PER_SERIES sheets and the number
-    is the sheet's position within its series.
+    is the sheet's 1-based position within its series (01..100).
     """
-    series = chr(ord("A") + page_no // SHEETS_PER_SERIES)
-    return "{}-{:02d}".format(series, page_no % (SHEETS_PER_SERIES - 1))
+    index = page_no - 1
+    series = chr(ord("A") + index // SHEETS_PER_SERIES)
+    return "{}-{:02d}".format(series, (index % SHEETS_PER_SERIES) + 1)

@@ -29,3 +29,12 @@ def sum_area(db, job_id):
     return db.query_one(
         "SELECT COALESCE(SUM(area_sqft), 0) FROM results WHERE job_id = ?", (job_id,)
     )[0]
+
+
+def has_page(db, job_id, page_no):
+    return (
+        db.query_one(
+            "SELECT 1 FROM results WHERE job_id = ? AND page_no = ?", (job_id, page_no)
+        )
+        is not None
+    )

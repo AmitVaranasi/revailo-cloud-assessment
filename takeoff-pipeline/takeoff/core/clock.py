@@ -28,8 +28,8 @@ def wall_now():
 
 
 def stamp():
-    """Timestamp string for stored rows."""
-    return wall_now().isoformat(timespec="seconds")
+    """Timestamp string for stored rows (UTC, ISO 8601)."""
+    return utc_now().isoformat(timespec="seconds")
 
 
 def monotonic():
