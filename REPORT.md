@@ -2,14 +2,19 @@
 
 ## Executive Summary
 
-The complaint describes two customer-facing symptoms — takeoff totals that "feel off" on larger accounts, and intermittent morning slowness — alongside green ops dashboards and a recent "config and plumbing" release. Auditing every module in `takeoff-pipeline/` uncovered **6 distinct defects** (4 directly behind the reported symptoms, plus 2 unmentioned defects in rendering and API timestamps). None of them live in the arithmetic (`units.py` or `totals.py`); every one is in plumbing, idempotency, caching, or configuration:
+The complaint describes two customer-facing symptoms — takeoff totals that "feel off" on larger accounts, and intermittent morning slowness — alongside green ops dashboards and a recent "config and plumbing" release. Auditing every module in `takeoff-pipeline/` across two passes uncovered **11 defects** (4 directly behind the reported symptoms, 2 unmentioned core defects in rendering and API timestamps, plus 5 secondary correctness, billing, rollback, and observability defects). None of them live in the arithmetic (`units.py` or `totals.py`); every one is in plumbing, idempotency, caching, validation, observability, or configuration:
 
 1. **Non-idempotent result receipts (`ids.py`, `db.py`, `page_worker.py`, `dispatcher.py`, plus a backwards unit test in `test_worker.py`)** — Retries after transient progress-publish failures (4%/page) mint a new receipt per attempt, inserting duplicate rows into `results`, inflating totals by ~4% on large jobs, and over-incrementing `pages_done` into premature `"complete"` or 20s `"stuck"` states.
 2. **Set fingerprint omits drawing `scale` (`schemas.py`, `memo.py`)** — Any two jobs with the same `(sheet_size, total_pages)` but different drawing scales uploaded within 1 hour share memo keys, silently serving the first job's measurements to the second.
 3. **`shared_gate = true` placed in `[vision]` instead of `[flags]` in `settings.toml`** — `flags.SHARED_GATE` silently evaluates to `False`. Concurrent morning jobs each get an isolated `Gate(10)` instead of sharing the account-wide 10-call vision limit, triggering 429 storms, retry backoffs, and silently dropped pages when retries exhaust.
 4. **Completion check ignores `pages_failed` (`completion.py`)** — `is_settled` checks `pages_done == total_pages`. Any plan set with a corrupt page (`>= 97` pages) or a retry-exhausted page never settles, hanging for the full `20.0s` timeout and transitioning to `stuck` (previously masked intermittently when Defect 1 pushed `pages_done` back up to `total_pages`).
-5. **Off-by-one modulo in `sheet_label` (`render.py`)** — Using `page_no // 100` with `page_no % 99` produces `-00` labels at multiples of 99 and **collides** four page pairs in sets of 200–500 pages (`100/199 -> B-01`, `200/299 -> C-02`, `300/399 -> D-03`, `400/499 -> E-04`), giving those pairs identical rendered bytes and measurements.
+5. **Off-by-one series size in `sheet_label` (`render.py`)** — Dividing by `100` while taking the remainder modulo `99` produces `-00` labels at multiples of 99 and **collides** four page pairs in sets of 200–500 pages (`100/199 -> B-01`, `200/299 -> C-02`, `300/399 -> D-03`, `400/499 -> E-04`). Setting `SHEETS_PER_SERIES = 99` with 1-based indexing fixes only the 15 wrapped pages while preserving the historical label of the other 485 pages (including the docstring's `page 150 -> B-51`).
 6. **API timestamps label `America/Chicago` local time as UTC (`clock.py`, `serializers.py`)** — `clock.stamp()` stores naive regional wall-clock time while `serializers.iso_utc()` appends `"Z"` without converting, making `created_at` and `updated_at` 6 hours off in CST (5 hours in CDT) and ambiguous across DST fall-back.
+7. **Post-storage retries re-bill the vision service & race progress counts (`page_worker.py`, `repo_results.py`)** — If `progress.publish` fails after a result is persisted and the memo misses (or is disabled), every retry re-calls `vision_client.analyze` (4 billed calls for 1 page). Recording and counting atomically in `results` and reusing `repo_results.get` on retries eliminates duplicate billing and gives progress events exact committed counts.
+8. **`handler.lambda_handler` crashes when events carry no `gate` (`handler.py`, `limiter.py`)** — Real JSON Lambda events never include a Python `Gate` object, so `event.get("gate")` passed `None` into `with gate:`, crashing with `TypeError`. Also capped `limiter.vision_gate()` at `vision.MAX_CONCURRENT` so misconfigured `max_in_flight > 10` cannot reintroduce 429s.
+9. **Non-integral numeric inputs silently truncated; `inf` crashes with HTTP 500 (`schemas.py`)** — `_int_field` used `int(float(str(raw)))`, silently turning `total_pages=120.9` into `120` and `scale="48.7"` into `48`, and raising an unhandled `OverflowError` (500) on `"inf"`.
+10. **Failed pages and stuck jobs are invisible to metrics & default logs; `app.log_level` ignored (`dispatcher.py`, `completion.py`, `util/logging.py`)** — Neither `page.failed` nor `job.stuck` emitted any metric counter, failed pages logged at `INFO` while default log level is `WARNING` (explaining why ops dashboards looked green), and `util/logging.py` ignored `settings.app.log_level`.
+11. **`LEGACY_RUNNER` rollback path reintroduces Defects 3 & 4 (`legacy_runner.py`)** — Keeping OPS-2291 rollback safe: flipping `flags.LEGACY_RUNNER=true` previously reverted to a per-job `Semaphore(10)` (433 throttles, 6/6 jobs `stuck`) and `pages_done == total_pages` (20s hang on 120-page sets).
 
 `takeoff/services/vision.py` was **not modified**. All entry points listed in `takeoff-pipeline/README.md` keep their exact signatures and contracts.
 
@@ -17,7 +22,7 @@ The complaint describes two customer-facing symptoms — takeoff totals that "fe
 
 ## Reproducing and Verifying
 
-All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6).
+All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6) and `takeoff-pipeline/tests/test_regressions_round2.py` (15 tests covering Round-2 Defects 7–11 and the refined Defect 5 preservation check).
 
 ### Against the original unmodified codebase
 Copy `tests/test_regressions.py` into an unmodified copy of `takeoff-pipeline/` and run:
@@ -29,6 +34,14 @@ python -m pytest tests/test_regressions.py --tb=short -q
 
 **Observed result on original code:** `9 failed in 40.23s` (all 9 regression tests fail; existing 28 tests pass).
 
+### Against the Part 1 commit (`bf3e6a2`) before Round-2 fixes
+```bash
+cd takeoff-pipeline
+python -m pytest tests/test_regressions_round2.py -q --tb=line
+```
+
+**Observed result on `bf3e6a2`:** `12 failed, 3 passed in 40.25s` (the 3 passes are guard cases confirming `True`/`NaN` were already rejected and whole-number forms already accepted; all 12 defect assertions failed).
+
 ### Against the fixed codebase
 
 ```bash
@@ -36,7 +49,7 @@ cd takeoff-pipeline
 python -m pytest -v
 ```
 
-**Observed result on fixed code:** `37 passed in 0.55s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus all 9 new regression tests).
+**Observed result on fixed code:** `52 passed in 1.02s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus 9 Round-1 and 15 Round-2 regression tests).
 
 ### End-to-end CLI smoke check (120-page set with corrupt page 97)
 
@@ -47,11 +60,12 @@ python -m scripts.run_job --pages 120 --scale 48 --sheet ARCH_D
 
 **Observed result on fixed code:**
 ```text
-job job-4019ffc198ef  status=complete  pages=120  done=119  failed=1
-total area: 27,098.89 sq ft over 119 measured pages
-memo: {'hits': 4, 'misses': 120, 'size': 119}
-counters: {'vision.ok': 119, 'progress.published': 119, 'progress.failed': 4, 'page.retry': 5, 'vision.timeout': 1}
-as of 2026-11-30 15:21:17 (America/Chicago)
+2026-12-02 10:46:44,929 WARNING takeoff.dispatcher: page job-ed35513bd296/97 failed: page 97 is corrupt and cannot be rendered
+job job-ed35513bd296  status=complete  pages=120  done=119  failed=1
+total area: 26,931.02 sq ft over 119 measured pages
+memo: {'hits': 0, 'misses': 124, 'size': 119}
+counters: {'vision.ok': 119, 'progress.published': 119, 'progress.failed': 5, 'page.retry': 10, 'vision.timeout': 5, 'page.failed': 1, 'job.complete': 1}
+as of 2026-12-02 12:46:44 (America/Chicago)
 elapsed: 0.07s
 ```
 
@@ -68,7 +82,7 @@ elapsed: 0.07s
 - **Observed before vs. after:**
   - **120-page job (`scale=48`, `seed=42`, real vision & progress):**
     - **Before:** `status=stuck`, `elapsed=20.01s`, `pages_done=123`, `pages_failed=1`, `measured_pages=123` (expected `119`; 4 pages stored twice: `{1: 2, 8: 2, 37: 2, 90: 2}`), `actual_total=28,286.18` vs. `expected_total=27,209.57` (**+1,076.61 sq ft / +3.96% inflated**).
-    - **After:** `status=complete`, `elapsed=0.04s`, `pages_done=119`, `pages_failed=1`, `measured_pages=119` (`0` duplicates), `actual_total=27,098.89` vs. `expected_total=27,098.89` (**+0.00 / 0.00% diff**; expected base differs from original because Defect 5 fixed `sheet_label` for pages 99–120).
+    - **After:** `status=complete`, `elapsed=0.05s`, `pages_done=119`, `pages_failed=1`, `measured_pages=119` (`0` duplicates), `actual_total=26,931.02` vs. `expected_total=26,931.02` (**+0.00 / 0.00% diff**; expected base differs from original only on page 99 where Defect 5 replaced invalid `A-00` with `A-99`).
   - **Direct duplicate delivery (`test_defect1_duplicate_delivery_is_idempotent`):**
     - **Before:** `repo_results.count == 2`, `totals.job_total == 100.0` (expected `50.0`), `pages_done == 2`.
     - **After:** `repo_results.count == 1`, `totals.job_total == 50.0`, `pages_done == 1`.
@@ -128,14 +142,15 @@ elapsed: 0.07s
 
 ---
 
-### 5. Off-by-one modulo in `sheet_label` collides pages in 200–500 page plan sets (Medium)
+### 5. Off-by-one series size in `sheet_label` collides pages in 200–500 page plan sets (Medium)
 
 - **Files:** `takeoff/workers/render.py`
-- **Reproduction test:** `python -m pytest tests/test_regressions.py -k defect5 -v`
+- **Reproduction tests:** `python -m pytest tests/test_regressions.py -k defect5 -v && python -m pytest tests/test_regressions_round2.py -k test_r1 -v`
 - **Observed before vs. after (500-page set, 495 valid non-corrupt pages):**
-  - **Before:** `491` unique labels/payloads out of `495` valid pages: 4 colliding pairs (`B-01: [100, 199]`, `C-02: [200, 299]`, `D-03: [300, 399]`, `E-04: [400, 499]`), 5 invalid `-00` labels (`99 -> A-00`, `198 -> B-00`, `297 -> C-00`, `396 -> D-00`, `495 -> E-00`), and shifted series starts (`C-02`, `D-03`, `E-04`).
-  - **After:** `495/495` unique labels and rendered byte payloads (`A-01..A-100`, `B-01..B-100`, ..., `E-01..E-100`), `0` collisions, `0` `-00` labels.
-- **Fix:** Updated `sheet_label(page_no)` to use 1-based indexing with `SHEETS_PER_SERIES` consistently for both quotient and remainder: `index = page_no - 1`, `series = chr(ord("A") + index // SHEETS_PER_SERIES)`, `number = (index % SHEETS_PER_SERIES) + 1`.
+  - **Before (original):** `491` unique labels/payloads out of `495` valid pages: 4 colliding pairs (`B-01: [100, 199]`, `C-02: [200, 299]`, `D-03: [300, 399]`, `E-04: [400, 499]`), 5 invalid `-00` labels (`99 -> A-00`, `198 -> B-00`, `297 -> C-00`, `396 -> D-00`, `495 -> E-00`), and shifted series starts (`C-02`, `D-03`, `E-04`).
+  - **Before (round-1 over-fix with `SHEETS_PER_SERIES = 100`):** Fixed uniqueness, but silently renumbered **402** historically valid pages (`page 150` changed from `B-51` to `B-50`, contradicting `sheet_label`'s docstring example and changing re-run totals for historical sets).
+  - **After (`SHEETS_PER_SERIES = 99`):** `495/495` unique two-digit labels (`A-01..A-99`, `B-01..B-99`, ...), `0` collisions, `0` `-00` labels, `sheet_label(150) == "B-51"`, and only the **15** previously wrapped/broken pages (`99, 198–199, 297–299, 396–399, 495–499`) changed out of 500.
+- **Fix:** Set `SHEETS_PER_SERIES = 99` (matching the 2-digit `01..99` format and the docstring example `page 150 is B-51`) with 1-based indexing: `index = page_no - 1`, `series = chr(ord("A") + index // SHEETS_PER_SERIES)`, `number = (index % SHEETS_PER_SERIES) + 1`.
 - **Why it manifests this way:** Combining `page_no // 100` (100 sheets per series) with `page_no % 99` (`SHEETS_PER_SERIES - 1`) forces 100 pages per series into 99 remainders (pigeonhole collision on the first and last page of series B, C, D, and E). Because `render_page` embeds `label` into `page.data`, page 199 renders identical bytes to page 100 (and 299 to 200, 399 to 300, 499 to 400), causing the vision fixture to return the earlier sheet's area. Pages `1..98` are unaffected, so small/medium customers never encounter it; only large accounts with `>= 199`-page sets hit collisions (and `>= 99` hit `-00`). Existing tests only tested `render_page(job, 4)` (`test_worker.py`).
 
 ---
@@ -154,12 +169,72 @@ elapsed: 0.07s
 
 ---
 
+### 7. Post-storage retries re-bill the vision service and race progress counts (Medium)
+
+- **Files:** `takeoff/workers/page_worker.py`, `takeoff/storage/repo_results.py`, `takeoff/storage/repo_pages.py`
+- **Reproduction tests:** `python -m pytest tests/test_regressions_round2.py -k test_r4 -v`
+- **Observed before vs. after:**
+  - **1-page job with 3 `progress.publish` failures and `MEASUREMENT_CACHE=False`:**
+    - **Before:** `vision.analyze_page` called **4 times** for 1 already-persisted page.
+    - **After:** `vision.analyze_page` called **1 time** (reuses `repo_results.get`).
+  - **12-page job progress counts (`test_r4_progress_reports_the_committed_count`):**
+    - **Before:** Concurrent workers read an estimated `pages_done + 1` before committing, producing duplicate counts instead of `[1..12]` (and committing `mark_done` before `progress.publish` allowed `wait_for_settle` to return while the last page's progress event was still retrying, dropping `progress.published` to `118/119`).
+    - **After:** `repo_results.record_and_count` commits the row and reads `COUNT(*)` atomically under `db.tx()`, announcing exact counts `[1..12]`, and `mark_done` runs after `progress.publish` so all `119/119` progress events finish before `wait_for_settle` returns.
+- **Why it manifests this way:** Because the vision service bills per call, retrying a page whose result was already saved in `results` (after a transient SNS error) unnecessarily re-bills vision whenever the memo cache is off, evicted, or cold (such as in a separate Lambda container). Checking `repo_results.get` before calling vision eliminates duplicate billing on retries.
+
+---
+
+### 8. Deployed `lambda_handler` crashes when events omit a `gate` (Medium)
+
+- **Files:** `takeoff/workers/handler.py`, `takeoff/services/limiter.py`, `takeoff/scheduler/dispatcher.py`
+- **Reproduction test:** `python -m pytest tests/test_regressions_round2.py -k test_r3 -v`
+- **Observed before vs. after:**
+  - **Before:** Calling `handler.lambda_handler({"job_id": "r3-lambda", "total_pages": 3, "page_no": 1}, None, db)` raised unhandled `TypeError: 'NoneType' object does not support the context manager protocol`.
+  - **After:** Returns `{"job_id": "r3-lambda", "page_no": 1, "area_sqft": ...}` cleanly using `limiter.vision_gate()`.
+- **Fix:** Added `limiter.vision_gate()` (which also clamps capacity to `min(settings.vision.max_in_flight, vision.MAX_CONCURRENT)` so a misconfigured `max_in_flight > 10` cannot reintroduce 429s) and defaulted `gate = event.get("gate") or limiter.vision_gate()` in `handler.lambda_handler` and `dispatcher.gate_for`.
+- **Why it manifests this way:** Real Lambda JSON events never carry an in-memory Python `Gate` object, so `event.get("gate")` always evaluates to `None`. `test_worker.py` only tested `handler.invoke`, never `handler.lambda_handler`.
+
+---
+
+### 9. Non-integral inputs are silently truncated and `inf` crashes with HTTP 500 (Low/Medium)
+
+- **Files:** `takeoff/api/schemas.py`
+- **Reproduction tests:** `python -m pytest tests/test_regressions_round2.py -k test_r2 -v`
+- **Observed before vs. after:**
+  - **Before:** `total_pages=120.9` silently became `120`, `scale="48.7"` silently became `48`, and `total_pages="inf"` / `float("inf")` raised unhandled `OverflowError` (mapped by `api/errors.py` to HTTP `500`).
+  - **After:** All fractional values, booleans, `inf`, and `nan` raise `ValidationError` (HTTP `400`), while integral forms (`120`, `120.0`, `"120"`) remain accepted.
+- **Why it manifests this way:** `_int_field` called `int(float(str(raw)))`, catching only `(TypeError, ValueError)`. `int()` truncates fractional floats toward zero and raises `OverflowError` on infinity. Existing `test_api.py` only tested an out-of-set integer (`scale=50`).
+
+---
+
+### 10. Failed pages and stuck jobs are invisible to metrics & default logs; `app.log_level` ignored (Low/Medium)
+
+- **Files:** `takeoff/scheduler/dispatcher.py`, `takeoff/scheduler/completion.py`, `takeoff/util/logging.py`
+- **Reproduction tests:** `python -m pytest tests/test_regressions_round2.py -k test_r5 -v`
+- **Observed before vs. after:**
+  - **Before:** A 100-page job with corrupt page 97 and a timed-out `stuck` job both emitted `0` `page.failed` and `0` `job.stuck` counters; failed pages logged at `INFO` while default log level was `WARNING`; `settings.app.log_level` in `defaults.py` was never read by `util/logging.py`.
+  - **After:** Emits `page.failed`, `job.complete`, and `job.stuck` metrics, logs failed pages and stuck jobs at `WARNING`, and `util/logging.py::resolve_level` honours `TAKEOFF_LOG_LEVEL` > `settings.app.log_level` > `WARNING`.
+- **Why it manifests this way:** Explains directly why "ops says everything is green and the dashboards look normal" — ops dashboards had counters for `vision.ok` and `progress.published` but no counter or `WARNING` log when pages failed permanently or jobs went `stuck`.
+
+---
+
+### 11. `LEGACY_RUNNER` rollback path reintroduces Defects 3 and 4 (Low — latent rollback risk)
+
+- **Files:** `takeoff/scheduler/legacy_runner.py`
+- **Reproduction tests:** `python -m pytest tests/test_regressions_round2.py -k test_r6 -v`
+- **Observed before vs. after:**
+  - **Before:** Running `legacy_runner.start_and_wait` on a 120-page set hung `20.01s` and ended `stuck` (`119 done, 1 failed`), and 6 concurrent jobs triggered **398–433 HTTP 429 throttles** with **6/6 jobs ending `stuck`**.
+  - **After:** 120-page set finishes in `< 0.1s` with `status=complete` (`119 done, 1 failed`), and 6 concurrent jobs finish with `0` throttles and `6/6 complete` (and `TAKEOFF_FLAGS__LEGACY_RUNNER=true pytest tests/test_api.py` passes `4/4`).
+- **Fix:** Delegated `legacy_runner.start_and_wait` to `dispatcher.gate_for`, `dispatcher.settle_after_retries`, and `completion.wait_for_settle` so an emergency OPS-2291 rollback cannot reintroduce the multi-job 429 storm or 20s stuck hangs.
+
+---
+
 ## Ruled Out
 
 Things that looked suspicious during the audit and were verified to be benign in the local codebase:
 
 1. **`takeoff/storage/repo_jobs.py::increment_done` & `increment_failed` (read-modify-write SQL):** Doing `SELECT pages_done` then `UPDATE SET pages_done = current + 1` looks like a textbook lost-update race. **Evidence ruling it out locally:** Both execute inside `with db.tx():`, which holds `Database._lock` (`threading.RLock`) across the full read, update, and commit. `tests/test_storage.py::test_increment_done_is_exact_under_contention` confirms exact `800/800` increments across 32 concurrent threads. *(Note: This pattern would race across distributed Lambdas in DynamoDB — see the AWS scaling section below.)*
-2. **`takeoff/scheduler/legacy_runner.py` (`_bump_done` race, local `Semaphore`, `time.time()`, `pages_done == total_pages`):** Contains genuine bugs (including an unlocked read-modify-write in `_bump_done`). **Evidence ruling it out:** `grep` confirms `_bump_done` is never called anywhere, and `legacy_runner.start_and_wait` is gated on `flags.LEGACY_RUNNER`, which is `False` in both `defaults.py` and `settings.toml`.
+2. **`takeoff/scheduler/legacy_runner.py::_bump_done` (unlocked read-modify-write):** `_bump_done` has a real unlocked race, and `legacy_runner` itself is off by default (`flags.LEGACY_RUNNER == False`), so it did **not** cause the customer complaint. **Evidence:** `grep` confirms `_bump_done` is never called anywhere. *(We still fixed `legacy_runner.start_and_wait` in Defect 11 so the OPS-2291 rollback switch cannot reintroduce Defects 3 & 4.)*
 3. **`takeoff/core/units.py` (area unit conversion):** First suspect for "numbers feel off." **Evidence ruling it out:** `SQM_PER_SQFT = 0.09290304` equals $0.3048^2$ exactly (international foot), `convert()` multiplies cleanly, and `display.units` defaults to `"sqft"` (`totals_body` does not convert at all under defaults).
 4. **`takeoff/storage/db.py` (`check_same_thread=False` and bare `except: raise`):** Both raise red flags on static review. **Evidence ruling it out:** Every DB method (`tx`, `execute`, `executemany`, `query`, `query_one`) acquires `self._lock` (`RLock`), serializing connection access safely, and the bare `except:` immediately re-raises without swallowing errors.
 5. **`takeoff/api/app.py::_status_cache` (`status_ttl_s = 0.25`):** Could cause stale reads on `GET /jobs/{job_id}`. **Evidence ruling it out:** `get_totals` bypasses `_status_cache` completely, `wait()` invalidates it before reading, and 250ms polling staleness cannot alter takeoff math or cause multi-second morning slowdowns. *(We still scoped its key by `(id(db), job_id)` to prevent cross-instance leaks in tests.)*

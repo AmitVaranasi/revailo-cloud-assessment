@@ -16,20 +16,26 @@ def set_status(db, job_id, page_no, status):
 
 
 def mark_done(db, job_id, page_no):
-    """Atomically transition a page to done and increment jobs.pages_done once."""
+    """Atomically transition a page to done and increment jobs.pages_done once.
+
+    Returns the job's pages_done after this transition, or None if the page
+    was already in a terminal state (no counter change)."""
     with db.tx() as cur:
         cur.execute(
             "UPDATE pages SET status = 'done' "
             "WHERE job_id = ? AND page_no = ? AND status NOT IN ('done', 'failed')",
             (job_id, page_no),
         )
-        if cur.rowcount == 1:
-            cur.execute(
-                "UPDATE jobs SET pages_done = pages_done + 1, updated_at = ? WHERE job_id = ?",
-                (clock.stamp(), job_id),
-            )
-            return True
-        return False
+        if cur.rowcount != 1:
+            return None
+        cur.execute(
+            "UPDATE jobs SET pages_done = pages_done + 1, updated_at = ? WHERE job_id = ?",
+            (clock.stamp(), job_id),
+        )
+        (pages_done,) = cur.execute(
+            "SELECT pages_done FROM jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        return pages_done
 
 
 def mark_failed(db, job_id, page_no):

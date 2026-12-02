@@ -24,8 +24,28 @@ def gate_for(job):
     """Concurrency gate the job's pages share while calling the vision
     service."""
     if flags.SHARED_GATE:
-        return limiter.shared("vision", settings.vision.max_in_flight)
+        return limiter.vision_gate()
     return limiter.local(settings.scheduler.per_job_concurrency, name="job:" + job.job_id)
+
+
+def settle_after_retries(db, job, page_no, last_error):
+    """Terminal accounting for a page whose attempts ran out. A page whose
+    result is committed is done (only a post-store step failed); otherwise
+    it is failed. Failures are counted and logged at WARNING so they are
+    visible on the dashboards and in default logs."""
+    if repo_results.has_page(db, job.job_id, page_no):
+        log.warning(
+            "page %s/%s result stored despite post-store error: %s",
+            job.job_id,
+            page_no,
+            last_error,
+        )
+        repo_pages.mark_done(db, job.job_id, page_no)
+        return True
+    log.warning("page %s/%s failed: %s", job.job_id, page_no, last_error)
+    if repo_pages.mark_failed(db, job.job_id, page_no):
+        metrics.incr("page.failed")
+    return False
 
 
 def run_page(db, job, page_no, gate, policy):
@@ -42,18 +62,7 @@ def run_page(db, job, page_no, gate, policy):
             metrics.incr("page.retry")
             if attempt < policy.max_attempts:
                 time.sleep(backoff.delay(policy, attempt))
-    if repo_results.has_page(db, job.job_id, page_no):
-        log.warning(
-            "page %s/%s result stored despite post-store error: %s",
-            job.job_id,
-            page_no,
-            last_error,
-        )
-        repo_pages.mark_done(db, job.job_id, page_no)
-        return True
-    log.info("page %s/%s failed: %s", job.job_id, page_no, last_error)
-    repo_pages.mark_failed(db, job.job_id, page_no)
-    return False
+    return settle_after_retries(db, job, page_no, last_error)
 
 
 def fan_out(db, job):

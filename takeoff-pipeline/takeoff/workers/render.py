@@ -17,7 +17,12 @@ from ..core.errors import RenderError
 from ..core.models import PageImage
 
 CORRUPT_EVERY = 97
-SHEETS_PER_SERIES = 100
+# Sheet numbers are two digits (01..99), so a series holds 99 sheets. The
+# original code divided by 100 but took the remainder modulo 99; 99 is the
+# value that agrees with the two-digit format, the docstring example
+# (page 150 is B-51) and the historical label of every page that was not
+# already broken.
+SHEETS_PER_SERIES = 99
 
 
 def render_page(job, page_no):
@@ -33,10 +38,10 @@ def render_page(job, page_no):
 
 
 def sheet_label(page_no):
-    """Sheet label for a page, e.g. page 1 is A-01 and page 150 is B-50.
+    """Sheet label for a page, e.g. page 1 is A-01 and page 150 is B-51.
 
     The series letter advances every SHEETS_PER_SERIES sheets and the number
-    is the sheet's 1-based position within its series (01..100).
+    is the sheet's 1-based position within its series (01..99).
     """
     index = page_no - 1
     series = chr(ord("A") + index // SHEETS_PER_SERIES)

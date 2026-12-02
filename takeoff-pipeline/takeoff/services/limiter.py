@@ -64,6 +64,17 @@ def local(capacity, name="local"):
     return Gate(capacity, name=name)
 
 
+def vision_gate():
+    """The process-wide gate for the vision service. Capacity comes from
+    settings but never exceeds the service's own account-wide limit, so a
+    mistyped max_in_flight cannot reintroduce 429s."""
+    from ..config import settings
+    from . import vision
+
+    capacity = min(int(settings.vision.max_in_flight), vision.MAX_CONCURRENT)
+    return shared("vision", capacity)
+
+
 def reset_registry():
     with _registry_lock:
         _registry.clear()
