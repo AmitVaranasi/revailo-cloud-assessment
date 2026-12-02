@@ -11,6 +11,18 @@ class TTLCache(object):
         self._lock = threading.Lock()
         self._items = {}
 
+    def _prune_locked(self, now):
+        """Evict expired entries from the head of the insertion-ordered dict.
+
+        Because ttl_s is constant and keys are moved to the tail on put(),
+        items are ordered by expires_at, making eviction amortised O(1)."""
+        while self._items:
+            first_key = next(iter(self._items))
+            expires_at, _ = self._items[first_key]
+            if now < expires_at:
+                break
+            del self._items[first_key]
+
     def get(self, key):
         now = self._clock()
         with self._lock:
@@ -24,8 +36,12 @@ class TTLCache(object):
             return value
 
     def put(self, key, value):
+        now = self._clock()
         with self._lock:
-            self._items[key] = (self._clock() + self.ttl_s, value)
+            self._prune_locked(now)
+            # Re-insert at the tail so insertion order stays sorted by expiry.
+            self._items.pop(key, None)
+            self._items[key] = (now + self.ttl_s, value)
 
     def invalidate(self, key):
         with self._lock:
@@ -36,5 +52,7 @@ class TTLCache(object):
             self._items.clear()
 
     def __len__(self):
+        now = self._clock()
         with self._lock:
+            self._prune_locked(now)
             return len(self._items)

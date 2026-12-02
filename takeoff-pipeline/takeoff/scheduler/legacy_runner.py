@@ -16,8 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 from ..config import settings
 from ..core.errors import PermanentError, TransientError
 from ..storage import repo_jobs
+from ..util.logging import get_logger
 from ..workers import handler
 from . import completion, dispatcher
+
+log = get_logger("legacy_runner")
 
 MAX_ATTEMPTS = 4
 POOL_SIZE = 24
@@ -41,6 +44,10 @@ def _run_page(db, job, page_no, gate):
         except TransientError as exc:
             last_error = exc
             time.sleep(0.01 * (2 ** (attempt - 1)))
+        except Exception as exc:
+            last_error = exc
+            log.exception("unexpected error on page %s/%s", job.job_id, page_no)
+            break
     return dispatcher.settle_after_retries(db, job, page_no, last_error)
 
 

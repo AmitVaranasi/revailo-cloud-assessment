@@ -62,6 +62,10 @@ def run_page(db, job, page_no, gate, policy):
             metrics.incr("page.retry")
             if attempt < policy.max_attempts:
                 time.sleep(backoff.delay(policy, attempt))
+        except Exception as exc:
+            last_error = exc
+            log.exception("unexpected error on page %s/%s", job.job_id, page_no)
+            break
     return settle_after_retries(db, job, page_no, last_error)
 
 

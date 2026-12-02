@@ -5,6 +5,9 @@ advance the job counter, publish a progress event, mark the page done.
 Raises on any failure; the scheduler decides whether to retry.
 """
 
+import threading
+from contextlib import contextmanager
+
 from ..cache import memo
 from ..config import flags
 from ..services import vision_client
@@ -13,6 +16,32 @@ from ..util.logging import get_logger
 from . import progress, render
 
 log = get_logger("worker")
+
+# Single-flight locks per in-flight (db, job_id, page_no) so concurrent
+# duplicate deliveries of the same page coalesce instead of billing the
+# vision service twice. Entries are refcounted and removed on exit.
+_flight_guard = threading.Lock()
+_in_flight = {}
+
+
+@contextmanager
+def _page_flight(db, job_id, page_no):
+    key = (id(db), job_id, page_no)
+    with _flight_guard:
+        entry = _in_flight.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _in_flight[key] = entry
+        entry[1] += 1
+        lock = entry[0]
+    try:
+        with lock:
+            yield
+    finally:
+        with _flight_guard:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _in_flight.pop(key, None)
 
 
 def _measure(job, page, gate):
@@ -34,18 +63,18 @@ def process_page(db, ctx):
 
     page = render.render_page(job, ctx.page_no)
 
-    # A redelivery of a page whose result is already committed (for example
-    # a retry after the progress event failed) reuses that result. It must
-    # not bill the vision service again, whether or not the memo still holds
-    # the page.
-    measurement = repo_results.get(db, job.job_id, ctx.page_no)
-    if measurement is None:
-        measurement = _measure(job, page, ctx.gate)
-        _, committed = repo_results.record_and_count(
-            db, ctx.receipt, job.job_id, ctx.page_no, measurement.area_sqft, measurement.source
-        )
-    else:
-        committed = repo_results.count(db, job.job_id)
+    # A redelivery of a page whose result is already committed — or a
+    # concurrent duplicate delivery arriving while the first is in flight —
+    # reuses the committed result instead of billing the vision service again.
+    with _page_flight(db, job.job_id, ctx.page_no):
+        measurement = repo_results.get(db, job.job_id, ctx.page_no)
+        if measurement is None:
+            measurement = _measure(job, page, ctx.gate)
+            _, committed = repo_results.record_and_count(
+                db, ctx.receipt, job.job_id, ctx.page_no, measurement.area_sqft, measurement.source
+            )
+        else:
+            committed = repo_results.count(db, job.job_id)
 
     # Announce the exact committed result count, then transition the page to
     # done. Keeping mark_done after progress.publish ensures wait_for_settle

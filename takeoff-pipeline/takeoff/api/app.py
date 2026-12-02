@@ -61,6 +61,9 @@ def submit_job(db, payload):
             log.exception("job %s crashed", job.job_id)
         finally:
             done.set()
+            with _runs_lock:
+                if _runs.get(key) is done:
+                    del _runs[key]
 
     threading.Thread(target=target, name="job-" + job.job_id, daemon=True).start()
     return serializers.job_row(repo_jobs.get(db, job.job_id))
@@ -93,9 +96,18 @@ def wait(db, job_id, timeout_s=None):
     with _runs_lock:
         done = _runs.get(key)
     if done is None:
-        raise NotFound(job_id)
+        # The job may already have finished and cleaned up its Event.
+        row = repo_jobs.get(db, job_id)
+        if row["status"] == "running":
+            raise NotFound(job_id)
+        _status_cache.invalidate(key)
+        return get_job(db, job_id)
     if timeout_s is None:
         timeout_s = float(settings.scheduler.completion_timeout_s) + 5.0
     done.wait(timeout_s)
+    if done.is_set():
+        with _runs_lock:
+            if _runs.get(key) is done:
+                del _runs[key]
     _status_cache.invalidate(key)
     return get_job(db, job_id)

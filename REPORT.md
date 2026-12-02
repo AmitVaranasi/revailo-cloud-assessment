@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-The complaint describes two customer-facing symptoms — takeoff totals that "feel off" on larger accounts, and intermittent morning slowness — alongside green ops dashboards and a recent "config and plumbing" release. Auditing every module in `takeoff-pipeline/` across two passes uncovered **11 defects** (4 directly behind the reported symptoms, 2 unmentioned core defects in rendering and API timestamps, plus 5 secondary correctness, billing, rollback, and observability defects). None of them live in the arithmetic (`units.py` or `totals.py`); every one is in plumbing, idempotency, caching, validation, observability, or configuration:
+The complaint describes two customer-facing symptoms — takeoff totals that "feel off" on larger accounts, and intermittent morning slowness — alongside green ops dashboards and a recent "config and plumbing" release. Auditing every module in `takeoff-pipeline/` across three passes uncovered **15 defects** (4 directly behind the reported symptoms, 2 unmentioned core defects in rendering and API timestamps, plus 9 secondary correctness, reliability, billing, memory, rollback, and observability defects). None of them live in the arithmetic (`units.py` or `totals.py`); every one is in plumbing, idempotency, caching, validation, observability, or configuration:
 
 1. **Non-idempotent result receipts (`ids.py`, `db.py`, `page_worker.py`, `dispatcher.py`, plus a backwards unit test in `test_worker.py`)** — Retries after transient progress-publish failures (4%/page) mint a new receipt per attempt, inserting duplicate rows into `results`, inflating totals by ~4% on large jobs, and over-incrementing `pages_done` into premature `"complete"` or 20s `"stuck"` states.
 2. **Set fingerprint omits drawing `scale` (`schemas.py`, `memo.py`)** — Any two jobs with the same `(sheet_size, total_pages)` but different drawing scales uploaded within 1 hour share memo keys, silently serving the first job's measurements to the second.
@@ -15,6 +15,10 @@ The complaint describes two customer-facing symptoms — takeoff totals that "fe
 9. **Non-integral numeric inputs silently truncated; `inf` crashes with HTTP 500 (`schemas.py`)** — `_int_field` used `int(float(str(raw)))`, silently turning `total_pages=120.9` into `120` and `scale="48.7"` into `48`, and raising an unhandled `OverflowError` (500) on `"inf"`.
 10. **Failed pages and stuck jobs are invisible to metrics & default logs; `app.log_level` ignored (`dispatcher.py`, `completion.py`, `util/logging.py`)** — Neither `page.failed` nor `job.stuck` emitted any metric counter, failed pages logged at `INFO` while default log level is `WARNING` (explaining why ops dashboards looked green), and `util/logging.py` ignored `settings.app.log_level`.
 11. **`LEGACY_RUNNER` rollback path reintroduces Defects 3 & 4 (`legacy_runner.py`)** — Keeping OPS-2291 rollback safe: flipping `flags.LEGACY_RUNNER=true` previously reverted to a per-job `Semaphore(10)` (433 throttles, 6/6 jobs `stuck`) and `pages_done == total_pages` (20s hang on 120-page sets).
+12. **Unexpected page exceptions swallowed in discarded futures, hanging the job (`dispatcher.py`, `legacy_runner.py`, `db.py`)** — Any non-`TakeoffError` exception (e.g., `ValueError`, `UnicodeEncodeError`, or `sqlite3.OperationalError` escaping `db.tx()`) died silently inside a discarded `ThreadPoolExecutor` future, never marking the page failed and hanging the job until `stuck`.
+13. **A `stuck` job stays `stuck` forever while background pages keep mutating totals (`repo_pages.py`, `completion.py`)** — After `wait_for_settle` timed out and set `status = 'stuck'`, in-flight workers kept completing pages and changing `job_total` without ever advancing the status to `complete`.
+14. **`TTLCache` never evicts expired entries and `app._runs` leaks finished job events (`ttl.py`, `app.py`)** — Expired entries accumulated indefinitely in memory and inflated `memo.stats()["size"]`, while `_runs` kept one `threading.Event` per submitted job forever.
+15. **Concurrent duplicate deliveries of the same page bill the vision service twice (`page_worker.py`)** — Two simultaneous `handler.invoke` calls for the same `(job_id, page_no)` both passed `repo_results.get == None` and called `vision.analyze_page` before either wrote to `results`.
 
 `takeoff/services/vision.py` was **not modified**. All entry points listed in `takeoff-pipeline/README.md` keep their exact signatures and contracts.
 
@@ -22,7 +26,7 @@ The complaint describes two customer-facing symptoms — takeoff totals that "fe
 
 ## Reproducing and Verifying
 
-All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6) and `takeoff-pipeline/tests/test_regressions_round2.py` (15 tests covering Round-2 Defects 7–11 and the refined Defect 5 preservation check).
+All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6), `takeoff-pipeline/tests/test_regressions_round2.py` (15 tests covering Defects 7–11 and the refined Defect 5 check), and `takeoff-pipeline/tests/test_regressions_round3.py` (7 tests covering Defects 12–15).
 
 ### Against the original unmodified codebase
 Copy `tests/test_regressions.py` into an unmodified copy of `takeoff-pipeline/` and run:
@@ -42,6 +46,14 @@ python -m pytest tests/test_regressions_round2.py -q --tb=line
 
 **Observed result on `bf3e6a2`:** `12 failed, 3 passed in 40.25s` (the 3 passes are guard cases confirming `True`/`NaN` were already rejected and whole-number forms already accepted; all 12 defect assertions failed).
 
+### Against the Round-2 commit (`669d9b1`) before Round-3 fixes
+```bash
+cd takeoff-pipeline
+TAKEOFF_SCHEDULER__COMPLETION_TIMEOUT_S=1.0 python -m pytest tests/test_regressions_round3.py --tb=short -q
+```
+
+**Observed result on `669d9b1`:** `6 failed` (every Round-3 defect reproduced cleanly: unexpected exception hung to `stuck`, `stuck` never promoted to `complete`, `len(TTLCache) == 1001`, 10 leaked `_runs` entries, and `2` vision calls for 1 concurrent page).
+
 ### Against the fixed codebase
 
 ```bash
@@ -49,7 +61,7 @@ cd takeoff-pipeline
 python -m pytest -v
 ```
 
-**Observed result on fixed code:** `52 passed in 1.02s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus 9 Round-1 and 15 Round-2 regression tests).
+**Observed result on fixed code:** `59 passed in 1.46s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus 9 Round-1, 15 Round-2, and 7 Round-3 regression tests).
 
 ### End-to-end CLI smoke check (120-page set with corrupt page 97)
 
@@ -229,6 +241,46 @@ elapsed: 0.07s
 
 ---
 
+### 12. Unexpected page exceptions are swallowed in discarded futures and hang the job (Medium)
+
+- **Files:** `takeoff/scheduler/dispatcher.py`, `takeoff/scheduler/legacy_runner.py`, `takeoff/storage/db.py`
+- **Reproduction tests:** `python -m pytest tests/test_regressions_round3.py -k test_r3_1 -v`
+- **Observed before vs. after:**
+  - **Before:** Raising `ValueError("boom on page 3")` on page 3 of a 5-page job silently vanished inside the discarded `ThreadPoolExecutor` future; `run_job` hung until `completion_timeout_s` and returned `status=stuck`, `pages_done=4`, `pages_failed=0`, `page.failed=0`, with no error logged. Similarly, `sqlite3.OperationalError("database is locked")` inside `db.tx()` escaped uncaught instead of raising `StorageBusy`.
+  - **After:** `run_page` (and `legacy_runner._run_page`) catches any remaining `Exception`, logs the traceback via `log.exception(...)`, and calls `settle_after_retries` so the job completes immediately (`status=complete`, `pages_done=4`, `pages_failed=1`, `page.failed=1`, error visible in logs). `db.tx()` also translates `sqlite3.OperationalError` into retryable `StorageBusy`.
+
+---
+
+### 13. A `stuck` job never recovers to `complete` while background pages keep mutating totals (Medium-Low)
+
+- **Files:** `takeoff/storage/repo_pages.py`, `takeoff/scheduler/completion.py`
+- **Reproduction test:** `python -m pytest tests/test_regressions_round3.py -k test_r3_2 -v`
+- **Observed before vs. after (12-page slow job timing out early at `0.03s`):**
+  - **Before:** At timeout `status=stuck`, `pages_done < 12`; once all 12 background pages finished, `pages_done == 12` and `job_total == 120.0`, but `status` stayed `stuck` forever — letting callers see changing totals under a seemingly terminal status.
+  - **After:** Once the final background page calls `mark_done` / `mark_failed`, `repo_pages._recover_stuck_if_settled` atomically promotes `status` from `stuck` to `complete` and emits `job.complete`. Also made `completion.wait_for_settle`'s deadline check atomic inside `db.tx()` so a job settling right at the deadline is marked `complete` rather than overwritten to `stuck`.
+
+---
+
+### 14. `TTLCache` never evicts expired entries and `app._runs` leaks finished job events (Low)
+
+- **Files:** `takeoff/cache/ttl.py`, `takeoff/api/app.py`
+- **Reproduction tests:** `python -m pytest tests/test_regressions_round3.py -k test_r3_3 -v`
+- **Observed before vs. after:**
+  - **`TTLCache` (1,000 expired entries + 1 fresh `put`):** Before: `len(cache) == 1001`. After: `len(cache) == 1` (amortised $O(1)$ head pruning on insertion-ordered `_items` during `put` and `__len__`, so `memo.stats()["size"]` excludes dead entries and memory stays bounded).
+  - **`api.app._runs` (10 submitted & completed jobs):** Before: `10` leaked `threading.Event` entries retained indefinitely. After: `0` leaked entries (cleaned up when `target()` finishes and after `wait()`, while repeat `wait()` calls on settled jobs fall back cleanly to `repo_jobs.get`).
+
+---
+
+### 15. Concurrent duplicate deliveries of the same page bill vision twice (Low)
+
+- **Files:** `takeoff/workers/page_worker.py`
+- **Reproduction test:** `python -m pytest tests/test_regressions_round3.py -k test_r3_4 -v`
+- **Observed before vs. after (2 simultaneous `handler.invoke` calls for the same `(job_id, page_no)`):**
+  - **Before:** Both threads saw `repo_results.get == None` and called `vision.analyze_page` (**2 billed vision calls** for 1 stored row).
+  - **After:** Refcounted per-`(id(db), job_id, page_no)` single-flight lock coalesces simultaneous in-process deliveries into **1 billed vision call** and 1 stored row, cleaning up the lock entry on exit (`_in_flight == {}`). *(In production AWS across separate Lambda containers, use a DynamoDB conditional claim lease on the `pages` item — see AWS Scaling section below.)*
+
+---
+
 ## Ruled Out
 
 Things that looked suspicious during the audit and were verified to be benign in the local codebase:
@@ -266,6 +318,7 @@ A Step Functions `Map` state's `MaxConcurrency` only bounds concurrency **within
 | **Defect 1 — Idempotent write + atomic counter** (`db.tx()` `RLock` + SQLite `UNIQUE(job_id, page_no)`) | **Partially** — deterministic key `(job_id, page_no)` translates directly, but `db._lock` does not exist across Lambdas | Use DynamoDB `results` PK=`job_id`, SK=`page_no` and a **DynamoDB `TransactWriteItems`** combining: (1) `Put` into `results` with `ConditionExpression="attribute_not_exists(job_id)"`, (2) conditional `Update` on `pages` (`#s <> :done AND #s <> :failed`), and (3) atomic **`ADD pages_done :one`** on `jobs` (replacing `repo_jobs.increment_done`'s read-modify-write, which WOULD suffer lost updates in DynamoDB!). Treat `ConditionalCheckFailed` as an idempotent success. Similarly use conditional `TransactWriteItems` with `ADD pages_failed :one` for permanent/exhausted failures only when no result exists. |
 | **Defect 2 — Measurement memo** (`memo.py` in-process `TTLCache`) | **Partially** — fixing `set_fingerprint` (including `scale`) and content-hashing `page.data` translates directly, but an in-process dict only caches per warm container | Shared **DynamoDB memo table with native TTL** (or ElastiCache) keyed on `PK = f"{set_fingerprint}#{page_no}"` (or `sha256(rendered_bytes)`), ensuring cache hits across Lambdas while keeping cross-scale isolation. |
 | **Defect 4 — Completion check** (`completion.wait_for_settle` polling loop) | **Better natively in Step Functions** | Let the Step Functions `Map` state track terminal completion of every branch (catching permanent/exhausted page errors per branch so one corrupt page does not abort the Map) and invoke a single **FinalizeJob Lambda** after the `Map` state completes, rather than polling DynamoDB. |
+| **Defect 15 — Concurrent duplicate page deliveries** (`page_worker._page_flight` in-process single-flight lock) | **No** — separate Lambda containers do not share locks | Before calling vision, perform a conditional **DynamoDB claim write** on the `pages` item (`UpdateItem` setting `status = 'in_progress', claim_expires_at = :now + :lease` with `ConditionExpression = "status = :pending OR (status = :in_progress AND claim_expires_at < :now)"`). A concurrent redelivery hitting `ConditionalCheckFailed` backs off briefly and reads the committed result from `results` instead of double-billing vision; if the first container crashes, the short lease expires and a retry takes over cleanly. |
 | **Defect 5 — Unique sheet labels** (`render.sheet_label`) | **Yes** | Pure deterministic logic (or title-block OCR/page-index fallback in the real PDF rasterizer). |
 | **Defect 6 — UTC timestamps** (`clock.stamp`, `serializers.iso_utc`) | **Yes** | Store UTC ISO-8601 directly in DynamoDB from every Lambda and serialize as RFC 3339 `"Z"`. |
 

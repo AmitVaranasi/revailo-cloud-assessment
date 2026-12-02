@@ -61,6 +61,9 @@ class Database(object):
             try:
                 yield cur
                 self._conn.commit()
+            except sqlite3.OperationalError as exc:
+                self._conn.rollback()
+                raise StorageBusy(str(exc)) from exc
             except BaseException:
                 self._conn.rollback()
                 raise
