@@ -6,15 +6,17 @@ __pycache__/
 .venv/
 venv/
 
-# Terraform & AWS (never commit state, plugins, secrets, or built zips)
+# Terraform & AWS (never commit state, plugins, secrets, plans, or built zips)
 .terraform/
 *.tfstate
 *.tfstate.*
 *.tfvars
 *.auto.tfvars
+*.tfplan
 crash.log
 crash.*.log
 *.zip
+cloud/build/
 .env
 .env.*
 
