@@ -25,7 +25,7 @@ _runs_lock = threading.Lock()
 
 
 def _cache_key(db, job_id):
-    return (id(db), job_id)
+    return (getattr(db, "_id", id(db)), job_id)
 
 
 def _run(db, job):
@@ -59,6 +59,10 @@ def submit_job(db, payload):
             _run(db, job)
         except Exception:  # pragma: no cover - surfaced via job status
             log.exception("job %s crashed", job.job_id)
+            try:
+                repo_jobs.set_status(db, job.job_id, "stuck")
+            except Exception:
+                pass
         finally:
             done.set()
             with _runs_lock:

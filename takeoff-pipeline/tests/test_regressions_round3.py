@@ -141,7 +141,7 @@ def test_r3_3_api_runs_registry_does_not_leak_finished_jobs(db):
             assert again["status"] == "complete"
 
     with app._runs_lock:
-        leaked = [k for k in app._runs if k[0] == id(db)]
+        leaked = [k for k in app._runs if k[0] == db._id]
     assert leaked == []
 
 

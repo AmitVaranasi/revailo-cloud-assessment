@@ -20,37 +20,54 @@ def is_settled(row):
     return (row["pages_done"] + row["pages_failed"]) >= row["total_pages"]
 
 
+def _mark_complete_once(db, job_id):
+    """Transition job to complete if not already complete. Returns True if
+    this call performed the transition."""
+    now = clock.stamp()
+    with db.tx() as cur:
+        cur.execute(
+            "UPDATE jobs SET status = 'complete', updated_at = ? "
+            "WHERE job_id = ? AND status != 'complete'",
+            (now, job_id),
+        )
+        return cur.rowcount == 1
+
+
 def wait_for_settle(db, job_id, timeout_s, poll_s):
     deadline = time.monotonic() + float(timeout_s)
     while time.monotonic() < deadline:
         row = repo_jobs.get(db, job_id)
         if is_settled(row):
-            repo_jobs.set_status(db, job_id, "complete")
-            metrics.incr("job.complete")
+            if _mark_complete_once(db, job_id):
+                metrics.incr("job.complete")
             return repo_jobs.get(db, job_id)
         time.sleep(float(poll_s))
     # Final atomic check at the deadline so a job that settled right as the
     # timeout expired is marked complete rather than overwritten to stuck.
     now = clock.stamp()
     settled_at_deadline = False
+    transitioned_complete = False
     with db.tx() as cur:
         row_vals = cur.execute(
-            "SELECT total_pages, pages_done, pages_failed FROM jobs WHERE job_id = ?",
+            "SELECT total_pages, pages_done, pages_failed, status FROM jobs WHERE job_id = ?",
             (job_id,),
         ).fetchone()
         if row_vals is not None and (row_vals[1] + row_vals[2]) >= row_vals[0]:
-            cur.execute(
-                "UPDATE jobs SET status = 'complete', updated_at = ? WHERE job_id = ?",
-                (now, job_id),
-            )
             settled_at_deadline = True
+            if row_vals[3] != "complete":
+                cur.execute(
+                    "UPDATE jobs SET status = 'complete', updated_at = ? WHERE job_id = ?",
+                    (now, job_id),
+                )
+                transitioned_complete = True
         else:
             cur.execute(
                 "UPDATE jobs SET status = 'stuck', updated_at = ? WHERE job_id = ?",
                 (now, job_id),
             )
     if settled_at_deadline:
-        metrics.incr("job.complete")
+        if transitioned_complete:
+            metrics.incr("job.complete")
         return repo_jobs.get(db, job_id)
     metrics.incr("job.stuck")
     row = repo_jobs.get(db, job_id)

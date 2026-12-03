@@ -64,7 +64,7 @@ def set_fingerprint(sheet_size, total_pages, scale=48):
     """Stable identity for an uploaded set. Two uploads of the same set must
     fingerprint the same way or the measurement memo never hits."""
     raw = "{}|{}|{}".format(sheet_size, int(total_pages), int(scale))
-    return hashlib.sha1(raw.encode("ascii")).hexdigest()[:16]
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def build_job(job_id, total_pages, scale=48, sheet_size="ARCH_D"):

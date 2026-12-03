@@ -5,6 +5,7 @@ result. In production this is DynamoDB; here it is SQLite so the pipeline
 can be run end to end on a laptop.
 """
 
+import itertools
 import sqlite3
 import threading
 import time
@@ -44,10 +45,12 @@ CREATE INDEX IF NOT EXISTS results_by_job ON results (job_id, page_no);
 """
 
 _BUSY_RETRIES = 5
+_DB_IDS = itertools.count(1)
 
 
 class Database(object):
     def __init__(self, path=":memory:"):
+        self._id = next(_DB_IDS)
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.executescript(SCHEMA)
         self._conn.commit()
@@ -88,17 +91,24 @@ class Database(object):
                 raise
 
     def executemany(self, sql, rows):
-        with self._lock:
-            self._conn.executemany(sql, rows)
-            self._conn.commit()
+        try:
+            with self._lock:
+                self._conn.executemany(sql, rows)
+                self._conn.commit()
+        except sqlite3.OperationalError as exc:
+            raise StorageBusy(str(exc)) from exc
 
     def query(self, sql, params=()):
-        with self._lock:
-            return self._conn.execute(sql, params).fetchall()
+        try:
+            with self._lock:
+                return self._conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise StorageBusy(str(exc)) from exc
 
     def query_one(self, sql, params=()):
         rows = self.query(sql, params)
         return rows[0] if rows else None
 
     def close(self):
-        self._conn.close()
+        with self._lock:
+            self._conn.close()

@@ -30,6 +30,8 @@ class Gate(object):
 
     def release(self):
         with self._lock:
+            if self._in_use <= 0:
+                raise ValueError("Gate released too many times")
             self._in_use -= 1
         self._sem.release()
 

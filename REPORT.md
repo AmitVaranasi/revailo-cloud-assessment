@@ -26,7 +26,7 @@ The complaint describes two customer-facing symptoms — takeoff totals that "fe
 
 ## Reproducing and Verifying
 
-All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6), `takeoff-pipeline/tests/test_regressions_round2.py` (15 tests covering Defects 7–11 and the refined Defect 5 check), and `takeoff-pipeline/tests/test_regressions_round3.py` (7 tests covering Defects 12–15).
+All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6), `takeoff-pipeline/tests/test_regressions_round2.py` (15 tests covering Defects 7–11 and the refined Defect 5 check), `takeoff-pipeline/tests/test_regressions_round3.py` (7 tests covering Defects 12–15), and `takeoff-pipeline/tests/test_edge_cases.py` (7 adversarial edge-case hardening tests covering `Database` GC address reuse, UTF-8 sheet sizes, default `PageContext(gate=None)`, crashed job threads, idempotent `job.complete` metrics, `Gate` over-release protection, and `db.query`/`executemany` `StorageBusy` translation).
 
 ### Against the original unmodified codebase
 Copy `tests/test_regressions.py` into an unmodified copy of `takeoff-pipeline/` and run:
@@ -61,7 +61,7 @@ cd takeoff-pipeline
 python -m pytest -v
 ```
 
-**Observed result on fixed code:** `59 passed in 1.46s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus 9 Round-1, 15 Round-2, and 7 Round-3 regression tests).
+**Observed result on fixed code:** `66 passed in 1.47s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus 9 Round-1, 15 Round-2, 7 Round-3, and 7 edge-case hardening tests).
 
 ### End-to-end CLI smoke check (120-page set with corrupt page 97)
 

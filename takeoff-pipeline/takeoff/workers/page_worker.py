@@ -26,7 +26,7 @@ _in_flight = {}
 
 @contextmanager
 def _page_flight(db, job_id, page_no):
-    key = (id(db), job_id, page_no)
+    key = (getattr(db, "_id", id(db)), job_id, page_no)
     with _flight_guard:
         entry = _in_flight.get(key)
         if entry is None:

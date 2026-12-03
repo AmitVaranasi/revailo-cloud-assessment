@@ -31,7 +31,7 @@ def render_page(job, page_no):
     if page_no % CORRUPT_EVERY == 0:
         raise RenderError("page {} is corrupt and cannot be rendered".format(page_no))
     label = sheet_label(page_no)
-    data = "{}|{}|{}".format(job.sheet_size, job.scale, label).encode("ascii")
+    data = "{}|{}|{}".format(job.sheet_size, job.scale, label).encode("utf-8")
     return PageImage(
         page_no=page_no, sheet_size=job.sheet_size, scale=job.scale, data=data, label=label
     )

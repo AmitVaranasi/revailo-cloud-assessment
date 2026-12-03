@@ -24,8 +24,8 @@ class TTLCache(object):
             del self._items[first_key]
 
     def get(self, key):
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             item = self._items.get(key)
             if item is None:
                 return None
@@ -36,8 +36,8 @@ class TTLCache(object):
             return value
 
     def put(self, key, value):
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             self._prune_locked(now)
             # Re-insert at the tail so insertion order stays sorted by expiry.
             self._items.pop(key, None)
@@ -52,7 +52,7 @@ class TTLCache(object):
             self._items.clear()
 
     def __len__(self):
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             self._prune_locked(now)
             return len(self._items)

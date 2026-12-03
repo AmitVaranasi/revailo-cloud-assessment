@@ -4,11 +4,13 @@ metrics."""
 
 from ..core.errors import VisionUnavailable
 from ..core.models import Measurement
-from . import metrics, vision
+from . import limiter, metrics, vision
 
 
-def analyze(page, gate):
+def analyze(page, gate=None):
     """Measure one rendered page. ``gate`` bounds in-flight calls."""
+    if gate is None:
+        gate = limiter.vision_gate()
     with metrics.timer("vision.analyze"):
         try:
             with gate:
