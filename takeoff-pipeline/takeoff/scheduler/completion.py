@@ -9,6 +9,7 @@ look at.
 import time
 
 from ..core import clock
+from ..core.errors import StorageBusy
 from ..services import metrics
 from ..storage import repo_jobs
 from ..util.logging import get_logger
@@ -36,11 +37,14 @@ def _mark_complete_once(db, job_id):
 def wait_for_settle(db, job_id, timeout_s, poll_s):
     deadline = time.monotonic() + float(timeout_s)
     while time.monotonic() < deadline:
-        row = repo_jobs.get(db, job_id)
-        if is_settled(row):
-            if _mark_complete_once(db, job_id):
-                metrics.incr("job.complete")
-            return repo_jobs.get(db, job_id)
+        try:
+            row = repo_jobs.get(db, job_id)
+            if is_settled(row):
+                if _mark_complete_once(db, job_id):
+                    metrics.incr("job.complete")
+                return repo_jobs.get(db, job_id)
+        except StorageBusy as exc:
+            log.debug("storage busy while polling job %s: %s", job_id, exc)
         time.sleep(float(poll_s))
     # Final atomic check at the deadline so a job that settled right as the
     # timeout expired is marked complete rather than overwritten to stuck.

@@ -93,7 +93,7 @@ def test_db_query_and_executemany_translate_operational_error_to_storage_busy(db
             raise sqlite3.OperationalError("database is locked")
 
         def executemany(self, *args, **kwargs):
-            raise sqlite3.OperationalError("database is locked")
+            raise sqlite3.OperationalError("database is busy")
 
     orig = db._conn
     db._conn = _BrokenConn()
@@ -104,3 +104,94 @@ def test_db_query_and_executemany_translate_operational_error_to_storage_busy(db
             db.executemany("INSERT INTO pages (job_id, page_no) VALUES (?, ?)", [("x", 1)])
     finally:
         db._conn = orig
+
+
+def test_db_does_not_mask_sql_syntax_or_schema_bugs_as_storage_busy(db):
+    """Non-lock OperationalErrors (such as 'no such column') must propagate
+    as sqlite3.OperationalError rather than being retried as StorageBusy."""
+    with pytest.raises(sqlite3.OperationalError):
+        db.query("SELECT no_such_col FROM jobs")
+    with pytest.raises(sqlite3.OperationalError):
+        db.execute("SELECT no_such_col FROM jobs")
+    with pytest.raises(sqlite3.OperationalError):
+        with db.tx() as cur:
+            cur.execute("SELECT no_such_col FROM jobs")
+
+
+def test_wait_for_settle_survives_transient_storage_busy_during_polling(db):
+    """A transient StorageBusy during polling must not crash wait_for_settle
+    or leave the job permanently stuck in 'running'."""
+    job = schemas.build_job("poll-busy", 1)
+    repo_jobs.create(db, job)
+    real_get = repo_jobs.get
+    calls = {"n": 0}
+
+    def flaky_get(database, job_id):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise StorageBusy("database is locked")
+        if calls["n"] == 3:
+            repo_jobs.increment_done(database, job_id)
+        return real_get(database, job_id)
+
+    with patch("takeoff.scheduler.completion.repo_jobs.get", side_effect=flaky_get):
+        row = completion.wait_for_settle(db, "poll-busy", timeout_s=0.5, poll_s=0.01)
+
+    assert row["status"] == "complete"
+    assert calls["n"] >= 3
+
+
+def test_settle_after_retries_handles_storage_busy_and_unexpected_errors(db, caplog):
+    """settle_after_retries must retry transient StorageBusy so the page still
+    reaches failed, and log rather than silently swallow unexpected exceptions."""
+    import logging
+    from takeoff.core.errors import RenderError
+    from takeoff.scheduler import dispatcher
+    from takeoff.storage import repo_pages
+
+    job = schemas.build_job("settle-busy", 2)
+    repo_jobs.create(db, job)
+    real_mark_failed = repo_pages.mark_failed
+    attempts = {"n": 0}
+
+    def flaky_mark_failed(database, job_id, page_no):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise StorageBusy("database is locked")
+        return real_mark_failed(database, job_id, page_no)
+
+    with patch("takeoff.scheduler.dispatcher.repo_pages.mark_failed", side_effect=flaky_mark_failed):
+        dispatcher.settle_after_retries(db, job, 1, RenderError("corrupt"))
+
+    assert attempts["n"] == 2
+    assert repo_jobs.get(db, "settle-busy")["pages_failed"] == 1
+    assert metrics.counter("page.failed") == 1
+
+    with caplog.at_level(logging.ERROR, logger="takeoff"), patch(
+        "takeoff.scheduler.dispatcher.repo_pages.mark_failed", side_effect=RuntimeError("db explode")
+    ):
+        assert dispatcher.settle_after_retries(db, job, 2, RenderError("corrupt")) is False
+    assert "db explode" in caplog.text
+
+
+def test_stuck_recovery_emits_job_recovered_without_double_counting_job_complete(db):
+    """A job that times out (job.stuck=1) and later finishes all remaining pages
+    must emit job.recovered=1 instead of double-counting into job.complete."""
+    from takeoff.storage import repo_pages
+
+    job = schemas.build_job("recover-metric", 2)
+    repo_jobs.create(db, job)
+    repo_pages.mark_done(db, "recover-metric", 1)
+
+    row = completion.wait_for_settle(db, "recover-metric", timeout_s=0.02, poll_s=0.01)
+    assert row["status"] == "stuck"
+    assert metrics.counter("job.stuck") == 1
+    assert metrics.counter("job.complete") == 0
+    assert metrics.counter("job.recovered") == 0
+
+    repo_pages.mark_done(db, "recover-metric", 2)
+    final = repo_jobs.get(db, "recover-metric")
+    assert final["status"] == "complete"
+    assert metrics.counter("job.stuck") == 1
+    assert metrics.counter("job.complete") == 0
+    assert metrics.counter("job.recovered") == 1

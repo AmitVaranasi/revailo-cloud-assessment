@@ -55,7 +55,7 @@ def mark_done(db, job_id, page_no):
             "SELECT pages_done FROM jobs WHERE job_id = ?", (job_id,)
         ).fetchone()
     if recovered:
-        metrics.incr("job.complete")
+        metrics.incr("job.recovered")
         log.info("stuck job %s settled to complete", job_id)
     return pages_done
 
@@ -78,7 +78,7 @@ def mark_failed(db, job_id, page_no):
         )
         recovered = _recover_stuck_if_settled(cur, job_id, now)
     if recovered:
-        metrics.incr("job.complete")
+        metrics.incr("job.recovered")
         log.info("stuck job %s settled to complete", job_id)
     return True
 

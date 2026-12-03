@@ -26,7 +26,7 @@ The complaint describes two customer-facing symptoms — takeoff totals that "fe
 
 ## Reproducing and Verifying
 
-All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6), `takeoff-pipeline/tests/test_regressions_round2.py` (15 tests covering Defects 7–11 and the refined Defect 5 check), `takeoff-pipeline/tests/test_regressions_round3.py` (7 tests covering Defects 12–15), and `takeoff-pipeline/tests/test_edge_cases.py` (7 adversarial edge-case hardening tests covering `Database` GC address reuse, UTF-8 sheet sizes, default `PageContext(gate=None)`, crashed job threads, idempotent `job.complete` metrics, `Gate` over-release protection, and `db.query`/`executemany` `StorageBusy` translation).
+All reproduction tests live in `takeoff-pipeline/tests/test_regressions.py` (9 tests covering Defects 1–6), `takeoff-pipeline/tests/test_regressions_round2.py` (15 tests covering Defects 7–11 and the refined Defect 5 check), `takeoff-pipeline/tests/test_regressions_round3.py` (7 tests covering Defects 12–15), and `takeoff-pipeline/tests/test_edge_cases.py` (11 edge-case hardening tests covering `Database` GC address reuse, UTF-8 sheet sizes, default `PageContext(gate=None)`, crashed job threads, idempotent `job.complete` / `job.recovered` metrics, `Gate` over-release protection, narrow lock/busy `StorageBusy` translation, `StorageBusy` resilience in `wait_for_settle`, and outer exception/retry protection in `settle_after_retries`).
 
 ### Against the original unmodified codebase
 Copy `tests/test_regressions.py` into an unmodified copy of `takeoff-pipeline/` and run:
@@ -61,7 +61,7 @@ cd takeoff-pipeline
 python -m pytest -v
 ```
 
-**Observed result on fixed code:** `66 passed in 1.47s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus 9 Round-1, 15 Round-2, 7 Round-3, and 7 edge-case hardening tests).
+**Observed result on fixed code:** `70 passed in 1.64s` (all 28 original tests — with the single inverted test in `test_worker.py` corrected — plus 9 Round-1, 15 Round-2, 7 Round-3, and 11 edge-case hardening tests).
 
 ### End-to-end CLI smoke check (120-page set with corrupt page 97)
 
@@ -247,17 +247,17 @@ elapsed: 0.07s
 - **Reproduction tests:** `python -m pytest tests/test_regressions_round3.py -k test_r3_1 -v`
 - **Observed before vs. after:**
   - **Before:** Raising `ValueError("boom on page 3")` on page 3 of a 5-page job silently vanished inside the discarded `ThreadPoolExecutor` future; `run_job` hung until `completion_timeout_s` and returned `status=stuck`, `pages_done=4`, `pages_failed=0`, `page.failed=0`, with no error logged. Similarly, `sqlite3.OperationalError("database is locked")` inside `db.tx()` escaped uncaught instead of raising `StorageBusy`.
-  - **After:** `run_page` (and `legacy_runner._run_page`) catches any remaining `Exception`, logs the traceback via `log.exception(...)`, and calls `settle_after_retries` so the job completes immediately (`status=complete`, `pages_done=4`, `pages_failed=1`, `page.failed=1`, error visible in logs). `db.tx()` also translates `sqlite3.OperationalError` into retryable `StorageBusy`.
+  - **After:** `run_page` (and `legacy_runner._run_page`) wraps its entire body (including `settle_after_retries`), logs any unexpected `Exception` via `log.exception(...)`, attaches a `future.add_done_callback` in `fan_out` / `legacy_runner` so no worker exception can disappear in a discarded future, and retries transient `StorageBusy` inside `settle_after_retries`. In `db.py`, `tx()`, `execute()`, `executemany()`, and `query()` translate **only** lock/busy `sqlite3.OperationalError`s (`"locked"` or `"busy"` in message) into `StorageBusy` while re-raising SQL bugs (e.g., `"no such column"`) unchanged.
 
 ---
 
 ### 13. A `stuck` job never recovers to `complete` while background pages keep mutating totals (Medium-Low)
 
 - **Files:** `takeoff/storage/repo_pages.py`, `takeoff/scheduler/completion.py`
-- **Reproduction test:** `python -m pytest tests/test_regressions_round3.py -k test_r3_2 -v`
+- **Reproduction tests:** `python -m pytest tests/test_regressions_round3.py -k test_r3_2 -v && python -m pytest tests/test_edge_cases.py -k "wait_for_settle or stuck_recovery" -v`
 - **Observed before vs. after (12-page slow job timing out early at `0.03s`):**
-  - **Before:** At timeout `status=stuck`, `pages_done < 12`; once all 12 background pages finished, `pages_done == 12` and `job_total == 120.0`, but `status` stayed `stuck` forever — letting callers see changing totals under a seemingly terminal status.
-  - **After:** Once the final background page calls `mark_done` / `mark_failed`, `repo_pages._recover_stuck_if_settled` atomically promotes `status` from `stuck` to `complete` and emits `job.complete`. Also made `completion.wait_for_settle`'s deadline check atomic inside `db.tx()` so a job settling right at the deadline is marked `complete` rather than overwritten to `stuck`.
+  - **Before:** At timeout `status=stuck`, `pages_done < 12`; once all 12 background pages finished, `pages_done == 12` and `job_total == 120.0`, but `status` stayed `stuck` forever — letting callers see changing totals under a seemingly terminal status. Additionally, a transient `StorageBusy` during polling crashed `wait_for_settle` leaving `status=running` permanently, and early recovery emitted both `job.stuck` and `job.complete` (double-counting one job on dashboards).
+  - **After:** Once the final background page calls `mark_done` / `mark_failed`, `repo_pages._recover_stuck_if_settled` atomically promotes `status` from `stuck` to `complete` and emits a separate **`job.recovered`** counter (rather than incrementing `job.complete`, keeping `job.complete + job.stuck` equal to total jobs with zero dashboard double-counting while still tracking post-timeout recoveries). `wait_for_settle` also treats transient `StorageBusy` during polling as "not settled yet" until the deadline and makes the final deadline settlement check atomic inside `db.tx()`.
 
 ---
 
@@ -345,6 +345,10 @@ A Step Functions `Map` state's `MaxConcurrency` only bounds concurrency **within
 ## Confidence, Suspicions, Next Steps & Falsifying Observation
 
 - **Confidence:** **High (for the local `takeoff-pipeline` codebase).** Every file in `takeoff/` and `tests/` was audited line-by-line, every defect has a deterministic failing-before / passing-after reproduction test, and stress runs up to 500 pages and 8 concurrent jobs (900 total pages) completed with `0` throttles, `0` dropped pages, and exact totals.
+- **Open design / judgment-call items left intentionally unchanged (documented rather than silently altered):**
+  - **Re-submitting an existing `job_id` with different parameters (e.g., a different `scale`):** `submit_job` treats `job_id` as an idempotency key and returns the existing job row (`test_submit_is_idempotent_per_job_id`). In production, rejecting parameter mismatches on an existing `job_id` with HTTP `409 Conflict` is safer; here `api/errors.py` defines only `400` and `404` and existing callers expect idempotent return on `job_id`.
+  - **`settings.vision.timeout_s` is unread locally:** `takeoff/services/vision.py` is an immutable dependency that simulates timeouts internally (`TimeoutError` at 2%) and does not accept a `timeout` argument. In production, the HTTP client calling the vision endpoint must pass `settings.vision.timeout_s` as its connect/read timeout so a hung upstream request cannot pin a concurrency slot indefinitely.
+  - **Python 3.8 `REGION_TZ` fallback (`clock.py:17-18`):** Because `zoneinfo` was added in Python 3.9, Python 3.8 falls back to a fixed `UTC-6 (CST)` offset, which is 1 hour off during CDT (DST) for `summary.py`'s local display and legacy naive regional rows (`clock.stamp()` now stores explicit UTC `+00:00`, so all newly stored timestamps and API responses are exact on Python 3.8+). Production should run Python 3.9+ (or install `backports.zoneinfo`).
 - **Suspected / open items not provable in the local harness:**
   - **Production DynamoDB & PDF layers:** The local harness swaps DynamoDB for single-process SQLite (hiding `repo_jobs.increment_done`'s read-modify-write race under true multi-Lambda concurrency) and swaps PDF rasterization for synthetic strings (hiding real DPI/scale calibration issues or title-block OCR mismatches).
   - **`progress_pct` when `pages_failed > 0`:** Currently `serializers.progress_pct` computes `100 * pages_done / total_pages`, so a completed 100-page job with 1 corrupt page shows `status: "complete"`, `pages_failed: 1`, `progress_pct: 99.0`. Product/UI should confirm whether a settled job with failed pages should display `99.0%` (succeeded) or `100.0%` (processed).

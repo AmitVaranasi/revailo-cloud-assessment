@@ -33,22 +33,27 @@ def _bump_done(db, job_id):
 
 def _run_page(db, job, page_no, gate):
     last_error = None
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            with gate:
-                handler.invoke(db, job, page_no, attempt, _NullGate())
-            return True
-        except PermanentError as exc:
-            last_error = exc
-            break
-        except TransientError as exc:
-            last_error = exc
-            time.sleep(0.01 * (2 ** (attempt - 1)))
-        except Exception as exc:
-            last_error = exc
-            log.exception("unexpected error on page %s/%s", job.job_id, page_no)
-            break
-    return dispatcher.settle_after_retries(db, job, page_no, last_error)
+    try:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                with gate:
+                    handler.invoke(db, job, page_no, attempt, _NullGate())
+                return True
+            except PermanentError as exc:
+                last_error = exc
+                break
+            except TransientError as exc:
+                last_error = exc
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(0.01 * (2 ** (attempt - 1)))
+            except Exception as exc:
+                last_error = exc
+                log.exception("unexpected error on page %s/%s", job.job_id, page_no)
+                break
+        return dispatcher.settle_after_retries(db, job, page_no, last_error)
+    except Exception:
+        log.exception("unhandled error in legacy _run_page for %s/%s", job.job_id, page_no)
+        return False
 
 
 class _NullGate(object):
@@ -67,7 +72,8 @@ def start_and_wait(db, job, create=True):
     def submit_all():
         with ThreadPoolExecutor(max_workers=POOL_SIZE) as pool:
             for page_no in range(1, job.total_pages + 1):
-                pool.submit(_run_page, db, job, page_no, gate)
+                fut = pool.submit(_run_page, db, job, page_no, gate)
+                fut.add_done_callback(dispatcher._log_future_exception(job.job_id, page_no))
 
     threading.Thread(target=submit_all, daemon=True).start()
 

@@ -48,6 +48,11 @@ _BUSY_RETRIES = 5
 _DB_IDS = itertools.count(1)
 
 
+def _is_lock_error(exc):
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 class Database(object):
     def __init__(self, path=":memory:"):
         self._id = next(_DB_IDS)
@@ -66,7 +71,9 @@ class Database(object):
                 self._conn.commit()
             except sqlite3.OperationalError as exc:
                 self._conn.rollback()
-                raise StorageBusy(str(exc)) from exc
+                if _is_lock_error(exc):
+                    raise StorageBusy(str(exc)) from exc
+                raise
             except BaseException:
                 self._conn.rollback()
                 raise
@@ -82,7 +89,9 @@ class Database(object):
                     self._conn.commit()
                     return cur
             except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc) or tries >= _BUSY_RETRIES:
+                if not _is_lock_error(exc):
+                    raise
+                if tries >= _BUSY_RETRIES:
                     raise StorageBusy(str(exc)) from exc
                 tries += 1
                 time.sleep(0.005 * tries)
@@ -96,14 +105,18 @@ class Database(object):
                 self._conn.executemany(sql, rows)
                 self._conn.commit()
         except sqlite3.OperationalError as exc:
-            raise StorageBusy(str(exc)) from exc
+            if _is_lock_error(exc):
+                raise StorageBusy(str(exc)) from exc
+            raise
 
     def query(self, sql, params=()):
         try:
             with self._lock:
                 return self._conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as exc:
-            raise StorageBusy(str(exc)) from exc
+            if _is_lock_error(exc):
+                raise StorageBusy(str(exc)) from exc
+            raise
 
     def query_one(self, sql, params=()):
         rows = self.query(sql, params)
