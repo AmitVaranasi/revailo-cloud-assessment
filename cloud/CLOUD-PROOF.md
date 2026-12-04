@@ -102,7 +102,7 @@ aws stepfunctions start-execution \
 # Same describe-execution (for -run2) and consistent-read dynamodb query
 ```
 
-Observed output from `./smoke.sh` (account IDs redacted):
+Observed output from `./smoke.sh` (account IDs redacted; note that AWS CLI formats `startDate`/`stopDate` in the host's local timezone `-08:00`, where `15:49:45-08:00` equals `23:49:45Z` UTC):
 
 ```text
 UTC timestamp: 2026-12-03T23:49:44Z
@@ -290,7 +290,8 @@ aws: [ERROR]: An error occurred (NoSuchEntity) when calling the GetRole operatio
 ### What could not be verified in this demo
 - **Account-wide cross-job / cross-environment concurrency limiting:** As noted in `ASSIGNMENT.md`, Step Functions `Map` `MaxConcurrency = 5` bounds only a single execution and does not enforce the external vision service's account-wide 10-call ceiling across concurrent jobs or environments (`prod`/`staging`/`dev`). The production design (central SQS queue + reserved-concurrency-10 proxy Lambda with `.waitForTaskToken`, or DynamoDB lease-slot table) is detailed in [`../REPORT.md`](../REPORT.md).
 - **Large-scale fan-out and Step Functions payload limits:** Only 3 pages (`[1, 2, 3]`) were tested; a 500-page `Map` execution returning per-page payloads could approach Step Functions' 256 KB state payload limit unless outputs are trimmed or written to S3 / run via Distributed Map.
-- **Transient Lambda/DynamoDB throttling under burst load and real PDF/vision latency:** Both smoke runs succeeded on the first attempt with a deterministic stand-in measurement, so the `Map` task `Retry` policy (`Lambda.ServiceException`, `Lambda.TooManyRequestsException`, `Lambda.SdkClientException`) and `DynamoDB` adaptive retry behavior were not triggered live.
+- **Transient Lambda/DynamoDB throttling under burst load and real PDF/vision latency:** Both smoke runs succeeded on the first attempt with a deterministic stand-in measurement, so the `Map` task `Retry` policy (`Lambda.ServiceException`, `Lambda.TooManyRequestsException`, `Lambda.SdkClientException`) and boto3's default standard DynamoDB retry behavior were not triggered live.
+- **Per-page error isolation (`Catch` inside `Map`) and strict worker input validation:** For this minimal demo, the `Map` state omits a `Catch` branch (so a permanent per-page failure would fail the whole execution rather than recording a failed page and continuing, unlike the production architecture noted in `REPORT.md`), and `worker.py` assumes valid positive `page_no` inputs from the orchestrator.
 - **Atomic multi-table job-counter accounting:** This demo writes only page rows to `results` and does not maintain a separate `jobs` summary item (`pages_done` / `pages_failed`) via `TransactWriteItems`.
 
 ### One cloud failure mode to test next
